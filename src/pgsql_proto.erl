@@ -104,7 +104,7 @@ init([DriverPid, Options]) ->
 	{ok, Sock} ->
 	    State = #state{options = CommonOpts,
 			   transport = Transport,
-			   ssl_options = SSLOpts,
+			   ssl_options = add_server_name(Host, SSLOpts),
 			   driver = DriverPid,
 			   gssapi = option(CommonOpts, gssapi, undefined),
                            as_binary = AsBinary,
@@ -117,6 +117,20 @@ init([DriverPid, Options]) ->
 	    Reason = {init, Error},
 	    {stop, Reason}
     end.
+
+%% All that ssl knows about the socket is the address of the other side, and it
+%% would compare the certificate with that
+add_server_name(Host, SSLOpts) when is_list(Host) ->
+    case proplists:is_defined(server_name_indication, SSLOpts)
+	orelse is_address(Host) of
+	true -> SSLOpts;
+	false -> [{server_name_indication, string:trim(Host, trailing, ".")} | SSLOpts]
+    end;
+add_server_name(_Host, SSLOpts) ->
+    SSLOpts.
+
+is_address("unix:" ++ _) -> true;
+is_address(Host) -> element(1, inet:parse_address(Host)) == ok.
 
 starttls(StateData) ->
     SSLRequest = <<?STARTTLS:32>>,
