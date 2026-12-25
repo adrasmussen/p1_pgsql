@@ -66,6 +66,9 @@
 
 -record(state, {options, ssl_options, transport,
                 sasl_state,
+                %% undefined: use passwords, function: waiting for the server,
+                %% done: both sides know who the other one is
+                gssapi,
 		driver, params, socket, oidmap, as_binary}).
 
 start(Options) ->
@@ -85,6 +88,7 @@ init([DriverPid, Options]) ->
 	     ({as_binary, _}) -> true;
 	     ({user, _}) -> true;
 	     ({password, _}) -> true;
+	     ({gssapi, _}) -> true;
 	     ({database, _}) -> true;
 	     ({transport, _}) -> true;
 	     ({connect_timeout, _}) -> true;
@@ -102,6 +106,7 @@ init([DriverPid, Options]) ->
 			   transport = Transport,
 			   ssl_options = SSLOpts,
 			   driver = DriverPid,
+			   gssapi = option(CommonOpts, gssapi, undefined),
                            as_binary = AsBinary,
 			   socket = Sock},
 	    case Transport of
@@ -166,6 +171,9 @@ authenticate(StateData) ->
 	%% Error response
 	{error_message, Message} ->
 	    {stop, {authentication, Message}};
+        {authenticate, {AuthMethod, AuthData}}
+	  when StateData#state.gssapi /= undefined ->
+	    authenticate_gssapi(AuthMethod, AuthData, StateData);
         {authenticate, {AuthMethod, AuthData}} ->
 	    case AuthMethod of
 		0 -> % Auth ok
@@ -229,6 +237,40 @@ authenticate(StateData) ->
 	Any ->
 	    {stop, {protocol_error, Any}}
     end.
+
+%% The option 'gssapi' is a fun that does the Kerberos part. It gets what the
+%% server sent, or <<>> to begin with, and returns one of
+%%   {continue, Token, NextFun}
+%%   {ok, Token}, once the server has proven who it is. <<>> isn't sent.
+%%   {error, Reason}
+%% Nothing else will do then: a server that asks for a password, or for nothing
+%% at all, may not be the one we wanted.
+authenticate_gssapi(0, _, #state{gssapi = done} = StateData) -> % Auth ok
+    setup(StateData, []);
+authenticate_gssapi(7, _, #state{gssapi = Step, sasl_state = undefined} = StateData)
+  when is_function(Step, 1) -> % GSSAPI
+    gssapi_step(Step, <<>>, StateData#state{sasl_state = gssapi});
+authenticate_gssapi(8, Token, #state{gssapi = Step, sasl_state = gssapi} = StateData)
+  when is_function(Step, 1) -> % GSSAPI continue
+    gssapi_step(Step, Token, StateData);
+authenticate_gssapi(AuthMethod, _, _) ->
+    {stop, {authentication, {gssapi_required, AuthMethod}}}.
+
+gssapi_step(Step, TokenIn, StateData) ->
+    case Step(TokenIn) of
+	{continue, TokenOut, NextStep} ->
+	    send_gssapi(TokenOut, StateData#state{gssapi = NextStep});
+	{ok, TokenOut} ->
+	    send_gssapi(TokenOut, StateData#state{gssapi = done});
+	{error, Error} ->
+	    {stop, {authentication, {gssapi, Error}}}
+    end.
+
+send_gssapi(<<>>, StateData) ->
+    authenticate(StateData);
+send_gssapi(Token, StateData) ->
+    ok = send(StateData#state.socket, encode_message(gssapi_response, Token)),
+    authenticate(StateData).
 
 setup(StateData, Params) ->
     %% Receive startup messages until ReadyForQuery
@@ -728,6 +770,8 @@ encode_message(sasl_initial_response, {Mech, Resp}) ->
     encode($p, Msg);
 encode_message(sasl_response, Resp) ->
     encode($p, Resp);
+encode_message(gssapi_response, Token) ->
+    encode($p, Token);
 encode_message(terminate, _) ->
     encode($X, <<>>);
 encode_message(squery, Query) -> % squery as in simple query.
